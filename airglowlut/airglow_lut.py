@@ -1,5 +1,7 @@
+import os
 import argparse
 import numpy as np
+import pandas as pd
 import dask
 from dask.diagnostics import ProgressBar
 from netCDF4 import Dataset
@@ -9,16 +11,21 @@ from scipy.optimize import curve_fit
 from scipy.interpolate import griddata
 from scipy.stats import pearsonr
 from datetime import datetime
-
+import ephem
+import warnings
+from time import sleep
 
 FIXED_HEIGHTS = np.array([10, 15, 25, 30, 35, 40, 45, 55, 60, 65, 75, 85, 270])
-FIXED_SZA = np.arange(20, 116, 5)  # 19 SZA
 
 FINE_HEIGHTS = np.linspace(0, 100, 340)  # ~0.295 km resolution from 0 to 100 km
 
+FIXED_LATDIF = np.arange(-75, 81, 5)  # 32 bins
+
 
 @dask.delayed
-def get_info(file_path: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+def get_info(
+    file_path: str, mask_downward: bool = True
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Read from the input data files
 
@@ -26,48 +33,184 @@ def get_info(file_path: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         - file_path (str): full path to the input data file
 
     Outputs:
-        - sza (np.ndarray): array of solar zenith angles (degrees)
+        Dictionary containing:
+        - subsolar_latitude (np.ndarray): array of subsolar latitudes (degrees)
+        - latitude (np.ndarray): array of latitudes (degrees)
+        - solar_zenith_angle (np.ndarray): array of solar zenith angles (degrees)
         - tangent_height (np.ndarray): array of tangent heights (km)
         - excited_o2 (np.ndarray): array of O2 in the singlet delta state (molec/cm3)
     """
-    with Dataset(file_path, "r") as nc:
-        excited_o2 = nc["singlet_delta/excited_O2"][:]
-        excited_o2_dofs = nc["singlet_delta/excited_O2_dofs"][:]
-        sza = nc["solar_zenith_angle"][:]
-        tangent_height = nc["tangent_height"][:]
+    while True:
+        # there are some issues when opening many netCDF files in parallel with dask tasks
+        # while the same code block works well on its own
+        # use this loop to retry opening the file a few times when it encouters a problem
+        ntries = 0
+        try:
+            with Dataset(file_path, "r") as nc:
+                time = nc["time"][:].filled(np.nan)
+                excited_o2 = nc["singlet_delta/excited_O2"][:].filled(np.nan)
+                excited_o2_dofs = nc["singlet_delta/excited_O2_dofs"][:].filled(np.nan)
+                sza = nc["solar_zenith_angle"][:].filled(np.nan)
+                lat = nc["latitude"][:].filled(np.nan)
+                tangent_height = nc["tangent_height"][:].filled(np.nan)
+                if_success = nc["singlet_delta/if_success"][:].filled(0).astype(bool)
+                nacross = nc.dimensions["across_track"].size
+                nvertical = nc.dimensions["vertical"].size
+        except Exception as e:
+            ntries += 1
+            sleep(0.1)
+            if ntries > 50:
+                raise e
+        else:
+            break
+
+    # Compute subsolar point latitude
+    timestamp = pd.Timestamp(2000, 1, 1) + pd.Timedelta(seconds=1) * time[:, 0]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=UserWarning)
+        ssp_lat = np.rad2deg([ssp(pd.Timestamp(i).to_pydatetime())[0] for i in timestamp])
+    ssp_lat = np.repeat(ssp_lat[:, np.newaxis], nacross, axis=1)
+    ssp_lat = np.repeat(ssp_lat[:, :, np.newaxis], nvertical, axis=2)
 
     # make sure the arrays have homogenous dimensions so we can concatenate them between files, pad with NaNs
     while sza.shape[1] < 9:
+        if_success = np.insert(if_success, -1, np.nan, axis=1)
+        ssp_lat = np.insert(ssp_lat, -1, np.nan, axis=1)
         sza = np.insert(sza, -1, np.nan, axis=1)
+        lat = np.insert(lat, -1, np.nan, axis=1)
         excited_o2 = np.insert(excited_o2, -1, np.nan, axis=1)
         excited_o2_dofs = np.insert(excited_o2_dofs, -1, np.nan, axis=1)
         tangent_height = np.insert(tangent_height, -1, np.nan, axis=1)
 
     while sza.shape[-1] < 16:
+        ssp_lat = np.insert(ssp_lat, -1, np.nan, axis=2)
         sza = np.insert(sza, -1, np.nan, axis=2)
+        lat = np.insert(lat, -1, np.nan, axis=2)
         excited_o2 = np.insert(excited_o2, -1, np.nan, axis=2)
         excited_o2_dofs = np.insert(excited_o2_dofs, -1, np.nan, axis=2)
         tangent_height = np.insert(tangent_height, -1, np.nan, axis=2)
 
+    # Some sanity filters
     excited_o2[excited_o2_dofs < 0.9] = np.nan
 
-    return sza, tangent_height, excited_o2
+    lat[np.abs(lat) > 90] = np.nan
+    sza[np.abs(sza) > 200] = np.nan
+    tangent_height[tangent_height < 0] = np.nan
+
+    if mask_downward:
+        maxline = np.nanargmax(lat[:, 3, 7])
+        minline = np.nanargmin(lat[:, 3, 7])
+        if_success[0:maxline] = False
+        if_success[minline:] = False
+
+    lat = lat[if_success]
+    sza = sza[if_success]
+    tangent_height = tangent_height[if_success]
+    excited_o2 = excited_o2[if_success]
+    ssp_lat = ssp_lat[if_success]
+
+    return {
+        "subsolar_latitude": ssp_lat,
+        "latitude": lat,
+        "solar_zenith_angle": sza,
+        "tangent_height": tangent_height,
+        "excited_o2": excited_o2,
+    }
 
 
 def gaussian(x: Union[float, np.ndarray], a: float, b: float, c: float) -> Union[float, np.ndarray]:
     return a * np.exp(-((x - b) ** 2) / (2 * c**2))
 
 
-def super_gaussian(
-    x: Union[float, np.ndarray], a: float, b: float, c: float, d: float
-) -> Union[float, np.ndarray]:
-    return a * np.exp(-b * x**c) + d
-
-
-def power_law(
+def quadratic(
     x: Union[float, np.ndarray], a: float, b: float, c: float
 ) -> Union[float, np.ndarray]:
-    return a * x**b + c
+    return a * x**2 + b * x + c
+
+
+def ssp(date: datetime):
+    """
+    Get the latitude and longitude of the sub-solar point
+
+    Inputs:
+        - date : UTC datetime object
+    Outputs:
+        - lat : sub-solar point latitude (radians)
+        - lon : sub-solar point longitude (radians)
+    """
+    if pd.isnull(date):
+        return np.nan, np.nan
+
+    greenwitch = ephem.Observer()
+    greenwitch.lon = "0"
+    greenwitch.lat = "0"
+    greenwitch.date = date
+    greenwitch.pressure = 0
+
+    sun = ephem.Sun(greenwitch)
+
+    sun.compute(greenwitch.date)
+
+    lon = sun.ra - greenwitch.sidereal_time()
+
+    if lon < -180:
+        lon = lon + 360
+    if lon > 180:
+        lon = lon - 360
+
+    lat = sun.dec
+
+    return lat, lon
+
+
+def derive_lut(
+    x_in: np.ndarray,
+    tangent_height_in: np.ndarray,
+    excited_o2_in: np.ndarray,
+    fixed_x: np.ndarray,
+    fixed_y: np.ndarray,
+    fixed_y_fine: np.ndarray,
+):
+    x_grid, height_grid = np.meshgrid(fixed_x, fixed_y)
+
+    print(f"Compute raw LUT from {excited_o2_in.size} entries")
+    excited_o2_lut = griddata((x_in, tangent_height_in), excited_o2_in, (x_grid, height_grid))
+
+    print("Compute gaussian fits LUT")
+    nx = fixed_x.size
+    excited_o2_gauss_fit_lut = np.zeros((fixed_y_fine.size, nx)) * np.nan
+    peak_height = np.zeros(nx) * np.nan
+    peak_width = np.zeros(nx) * np.nan
+    peak_amp = np.zeros(nx) * np.nan
+    for i, x in enumerate(fixed_x):
+        y = np.nan_to_num(excited_o2_lut[:, i], nan=0)  # set nans to 0
+        # initial guesses are peak [amplitude,height,width]
+        popt, _ = curve_fit(gaussian, fixed_y, y, p0=[8e10, 50, 10])
+        gauss_fit = gaussian(fixed_y, *popt)
+        r_squared = pearsonr(gauss_fit, y)[0] ** 2
+        if r_squared > 0.9:
+            peak_amp[i] = popt[0]
+            peak_height[i] = popt[1]
+            peak_width[i] = popt[2]
+
+            excited_o2_gauss_fit_lut[:, i] = gaussian(fixed_y_fine, *popt)
+
+    print("Compute parametrization")
+    # Parametrize the gaussian parameters as functions of distance from subsolar latitude
+    vid = ~np.isnan(peak_height)
+    x_vid = fixed_x[vid]
+
+    peak_amp_popt, _ = curve_fit(quadratic, x_vid, peak_amp[vid], p0=[-1e6, 1e7, 7e10])
+    peak_width_popt, _ = curve_fit(quadratic, x_vid, peak_width[vid], p0=[-1, 0, 11])
+    peak_height_popt, _ = curve_fit(quadratic, x_vid, peak_height[vid], p0=[1, 0, 45])
+
+    return (
+        excited_o2_lut,
+        excited_o2_gauss_fit_lut,
+        peak_height_popt,
+        peak_width_popt,
+        peak_amp_popt,
+    )
 
 
 def airglow_lut(indir: str, outfile: str) -> None:
@@ -83,84 +226,68 @@ def airglow_lut(indir: str, outfile: str) -> None:
         - indir (str): full path to the input data directory
         - outfile (str): full path to the output LUT file
     """
-    file_list = Path(indir).rglob("*.nc")
-    print("Load input files")
-    with ProgressBar():
-        results = dask.compute(*[get_info(i) for i in file_list])
 
-    sza = np.concatenate([i[0] for i in results], axis=0).reshape(-1, 16)
-    tangent_height = np.concatenate([i[1] for i in results], axis=0).reshape(-1, 16)
-    excited_o2 = np.concatenate([i[2] for i in results], axis=0).reshape(-1, 16)
+    data = {}
+    for month in range(1, 13):
+        file_list = list(Path(os.path.join(indir, "2010", f"{month:0>2}")).rglob("*.nc"))
 
-    fsza = sza.flatten()
-    fth = tangent_height.flatten()
-    fo2 = excited_o2.flatten()
+        print(f"Load input files for month {month:0>2}")
+        with ProgressBar():
+            results = dask.compute(*[get_info(i) for i in file_list])
 
-    ids = ~np.isnan(fsza) & ~np.isnan(fth) & ~np.isnan(fo2)
+        subsolar_latitude = np.concatenate(
+            [i["subsolar_latitude"] for i in results], axis=0
+        ).reshape(-1, 16)
+        lat = np.concatenate([i["latitude"] for i in results], axis=0).reshape(-1, 16)
+        sza = np.concatenate([i["solar_zenith_angle"] for i in results], axis=0).reshape(-1, 16)
+        tangent_height = np.concatenate([i["tangent_height"] for i in results], axis=0).reshape(
+            -1, 16
+        )
+        excited_o2 = np.concatenate([i["excited_o2"] for i in results], axis=0).reshape(-1, 16)
 
-    x, y = np.meshgrid(FIXED_SZA, FIXED_HEIGHTS)
+        lat_dif = lat - subsolar_latitude
 
-    print("Compute raw LUT")
-    excited_o2_lut = griddata((fsza[ids], fth[ids]), fo2[ids], (x, y))
+        # The airglow column will be maximum at the sub-solar point latitude
+        # and decrease away from that latitude
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            mean_lat_dif = np.nanmean(lat_dif, axis=1)
+            mean_sza = np.nanmean(sza, axis=1)
+            airglow_column = np.trapz(excited_o2, np.ma.masked_array(tangent_height) * 1e5, axis=1)
+        data[month] = {}
+        data[month]["mean_lat_dif"] = mean_lat_dif
+        data[month]["excited_o2_column"] = airglow_column
+        data[month]["mean_sza"] = mean_sza
+        data[month]["lat_dif"] = lat_dif
+        data[month]["sza"] = sza
+        data[month]["excited_o2"] = excited_o2
+        data[month]["tangent_height"] = tangent_height
 
-    print("Compute gaussian fits LUT")
-    nSZA = FIXED_SZA.size
-    excited_o2_gauss_fit_lut = np.zeros((FINE_HEIGHTS.size, nSZA)) * np.nan
-    peak_height = np.zeros(nSZA) * np.nan
-    peak_width = np.zeros(nSZA) * np.nan
-    peak_amp = np.zeros(nSZA) * np.nan
-    for i, sza in enumerate(FIXED_SZA):
-        y = np.nan_to_num(excited_o2_lut[:, i], nan=0)  # set nans to 0
-        # initial guesses are peak [amplitude,height,width]
-        popt, _ = curve_fit(gaussian, FIXED_HEIGHTS, y, p0=[8e10, 50, 10])
-        gauss_fit = gaussian(FIXED_HEIGHTS, *popt)
-        r_squared = pearsonr(gauss_fit, y)[0] ** 2
-        if r_squared > 0.9 and sza <= 100:
-            peak_amp[i] = popt[0]
-            peak_height[i] = popt[1]
-            peak_width[i] = popt[2]
+    flat_dif = np.array([j for i in range(1, 13) for j in data[i]["lat_dif"].flatten()])
+    fsza = np.array([j for i in range(1, 13) for j in data[i]["sza"].flatten()])
+    fo2 = np.array([j for i in range(1, 13) for j in data[i]["excited_o2"].flatten()])
+    fth = np.array([j for i in range(1, 13) for j in data[i]["tangent_height"].flatten()])
 
-            excited_o2_gauss_fit_lut[:, i] = gaussian(FINE_HEIGHTS, *popt)
+    ids = ~np.isnan(flat_dif) & ~np.isnan(fsza) & ~np.isnan(fth) & ~np.isnan(fo2) & (fsza <= 100)
 
-    print("Compute parametrization")
-    # Parametrize the gaussian parameters as functions of SZA
-    vid = ~np.isnan(peak_height)
-    sza_vid = FIXED_SZA[vid]
-
-    # for each fit we set a rough error estimate and deweight the higher SZA
-    # For widths use a linear fit
-    width_weights = np.ones(sza_vid.size) * 5
-    width_weights[sza_vid < 70] = 2
-    peak_width_popt, _ = curve_fit(
-        power_law,
-        sza_vid,
-        peak_width[vid],
-        p0=[1, 2, 10],
-        sigma=width_weights,
-        bounds=((-np.inf, 2, 8), (np.inf, 3, 14)),
-    )
-
-    # For amplitudes and heights, use a super gaussian fit
-    amp_weights = np.ones(sza_vid.size) * 4e10
-    amp_weights[sza_vid < 70] = 1e10
-    peak_amp_popt, _ = curve_fit(
-        power_law,
-        sza_vid,
-        peak_amp[vid],
-        p0=[1, 2, 1e11],
-        sigma=amp_weights,
-        bounds=((-np.inf, 2, 6e10), (np.inf, 3, 1e11)),
-    )
-
-    # for the height use a super gaussian fit and deweight the heights above 70 sza
-    height_weights = np.ones(sza_vid.size) * 10
-    height_weights[sza_vid < 70] = 3
-    peak_height_popt, _ = curve_fit(
-        super_gaussian, sza_vid, peak_height[vid], p0=[-1e4, 1e-10, 2, 1e4], sigma=height_weights
+    # parametrize the relationship of total column vs distance from subsolar latitude
+    (
+        excited_o2_lut,
+        excited_o2_gauss_fit_lut,
+        peak_height_popt,
+        peak_width_popt,
+        peak_amp_popt,
+    ) = derive_lut(
+        flat_dif[ids],
+        fth[ids],
+        fo2[ids],
+        FIXED_LATDIF,
+        FIXED_HEIGHTS,
+        FINE_HEIGHTS,
     )
 
     description = """Lookup table of number density of O2 molecules at singlet delta state
-    as a function of solar zenith angle and altitude. Also includes gaussian fits to these
+    as a function of altitude and  latitude distance from the subsolar point. Also includes gaussian fits to these
     profiles and the parametrization of the gaussian parameters as functions of solar zenith angle.
     """
 
@@ -169,13 +296,16 @@ def airglow_lut(indir: str, outfile: str) -> None:
     https://doi.org/10.7910/DVN/T1WRWQ, Harvard Dataverse, V1
     """
 
-    usage = """Use peak_amplitude_coefficients, and peak_width_coefficients with a power law:
-    p = peak_width_coefficients[:]
-    peak_width(sza) = p[0]*sza**p[1]+p[2]
+    usage = """Use the coefficients with a 2nd order polynomial e.g.:
 
-    Use peak_altitude_coefficients with a super gaussian:
     p = peak_altitude_coefficients[:]
-    peak_altitude(sza) = p[0]*exp(-p[1]*sza**p[2]) + p[3]
+    x = latitude_minus_subsolar_latitude
+    peak_altitude(x) = p[0]*x**2+p[1]*x+p[2]
+
+    Then you can use a gaussian function to get the parametrized profile for
+    a given x and a given altitude h (in km):
+
+    airglow_density = gaussian(h,peak_amplitude(x),peak_altitude(x),peak_width(x))
     """
 
     # Write the lookup table
@@ -186,50 +316,50 @@ def airglow_lut(indir: str, outfile: str) -> None:
         nc.usage = usage
 
         # used to save the parametrized gaussian coefficents
-        nc.createDimension("power_law_coef", 3)
-        nc.createVariable("peak_amplitude_coefficients", np.float64, ("power_law_coef",))
+        nc.createDimension("coefficients", 3)
+        nc.createVariable("peak_amplitude_coefficients", np.float64, ("coefficients",))
         nc["peak_amplitude_coefficients"][:] = peak_amp_popt
         peak_amp_atts = {
             "standard_name": "peak_amplitude_coefficients",
             "long_name": "peak amplitude coefficients",
-            "description": """power law coefficients for the gaussian peak amplitude of
-            excited_O2 as a function of solar zenith angle.
-            Peak amplitude = coef[0]*SZA**coef[1]+coef[2]""",
+            "description": """2nd order polynomial coefficients for the gaussian peak amplitude of
+            excited_O2 as a function of latitude distance from the subsolar latitude (X).
+            Peak amplitude = c[0]*X**2+c[1]*X+c[2]""",
         }
         nc["peak_amplitude_coefficients"].setncatts(peak_amp_atts)
 
-        nc.createVariable("peak_width_coefficients", np.float64, ("power_law_coef",))
+        nc.createVariable("peak_width_coefficients", np.float64, ("coefficients",))
         nc["peak_width_coefficients"][:] = peak_width_popt
         peak_width_atts = {
             "standard_name": "peak_width_coefficients",
             "long_name": "width coefficients",
-            "description": """power law coefficients for the gaussian peak width of
-            excited_O2 as a function of solar zenith angle.
-            Peak width = coef[0]*SZA**coef[1]+coef[2]""",
+            "description": """2nd order polynomial coefficients for the gaussian peak width of
+            excited_O2 as a function of latitude distance from the subsolar latitude (X).
+            Peak width = c[0]*X**2+c[1]*X+c[2]""",
         }
         nc["peak_width_coefficients"].setncatts(peak_width_atts)
 
-        nc.createDimension("super_gaussian_coef", 4)
-        nc.createVariable("peak_height_coefficients", np.float64, ("super_gaussian_coef",))
+        nc.createVariable("peak_height_coefficients", np.float64, ("coefficients",))
         nc["peak_height_coefficients"][:] = peak_height_popt
         peak_height_atts = {
             "standard_name": "peak_height_coefficients",
             "long_name": "height coefficients",
-            "description": """super gaussian coefficients for the gaussian peak height of
-            excited_O2 as a function of solar zenith angle.
-            Peak height = coef[0]*exp(-coef[1]*SZA**coef[2])+coef[3]""",
+            "description": """2nd order polynomial coefficients for the gaussian peak height of
+            excited_O2 as a function of latitude distance from the subsolar latitude (X).
+            Peak height = c[0]*X**2+c[1]*X+c[2]""",
         }
         nc["peak_amplitude_coefficients"].setncatts(peak_height_atts)
 
-        nc.createDimension("sza", nSZA)
-        nc.createVariable("sza", np.float32, dimensions=("sza",))
-        nc["sza"][:] = FIXED_SZA
-        sza_atts = {
-            "standard_name": "solar_zenith_angle",
-            "long_name": "solar zenith angle",
+        nc.createDimension("latitude_difference", FIXED_LATDIF.size)
+        nc.createVariable("latitude_difference", np.float32, dimensions=("latitude_difference",))
+        nc["latitude_difference"][:] = FIXED_LATDIF
+        latdif_atts = {
+            "standard_name": "latitude_difference",
+            "long_name": "latitude difference",
             "units": "degrees",
+            "description": "latitude minus subsolar latitude",
         }
-        nc["sza"].setncatts(sza_atts)
+        nc["latitude_difference"].setncatts(latdif_atts)
 
         nc.createDimension("height", FIXED_HEIGHTS.size)
         nc.createVariable("height", np.float32, dimensions=("height",))
@@ -251,7 +381,7 @@ def airglow_lut(indir: str, outfile: str) -> None:
         }
         nc["height"].setncatts(height_atts)
 
-        nc.createVariable("excited_o2", np.float32, dimensions=("height", "sza"))
+        nc.createVariable("excited_o2", np.float32, dimensions=("height", "latitude_difference"))
         nc["excited_o2"][:] = excited_o2_lut
         excited_o2_atts = {
             "standard_name": "excited_o2",
@@ -261,7 +391,9 @@ def airglow_lut(indir: str, outfile: str) -> None:
         }
         nc["excited_o2"].setncatts(excited_o2_atts)
 
-        nc.createVariable("excited_o2_gauss_fit", np.float32, dimensions=("fine_height", "sza"))
+        nc.createVariable(
+            "excited_o2_gauss_fit", np.float32, dimensions=("fine_height", "latitude_difference")
+        )
         nc["excited_o2_gauss_fit"][:] = excited_o2_gauss_fit_lut
         excited_o2_gauss_fit_atts = {
             "standard_name": "excited_o2_gauss_fit",
