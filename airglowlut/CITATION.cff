@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+authors:
+  - family-names: "Roche"
+    given-names: "Sebastien"
+title: "Oxygen Airglow LUT"
+version: 1.1.1
+date-released: 2026-08-19
+url: "https://github.com/rocheseb/oxygen_airglow_lut"
