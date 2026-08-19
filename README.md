@@ -1,5 +1,7 @@
 # README
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.22014860.svg)](https://doi.org/10.5281/zenodo.22014860)
+
 This code generates a lookup table and parametrization of oxygen airglow density profiles.
 
 It relies on data from:
